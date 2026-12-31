@@ -17,7 +17,9 @@ textarea{resize:vertical}
 .row{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.4rem;align-items:center}
 .main{background:var(--accent);border-color:var(--accent);color:var(--on)}
 #composer{margin:.75rem 0}
-#composer input{margin-top:.4rem}
+.inline{padding:0;border:0;background:none;color:var(--accent);text-decoration:underline;text-underline-offset:.15em;overflow-wrap:anywhere}
+.number{color:var(--accent);font-weight:700}
+.suggestions:empty{display:none}
 article{background:var(--card);border-left:5px solid var(--accent);border-radius:4px;padding:.75rem;margin:.6rem 0}
 article p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .tag{font-size:.85rem;padding:.1rem .6rem;border-radius:99px}
@@ -27,11 +29,11 @@ small{color:var(--mute)}
 </head>
 <body>
 <main>
-<input id="search" type="search" placeholder="Search text or tags" aria-label="Search notes">
+<input id="search" type="search" placeholder="Search text or tags, e.g. #castle &amp; #quest" aria-label="Search notes">
 <div id="composer">
   <textarea id="text" rows="3" placeholder="Write a note…" aria-label="New note"></textarea>
-  <input id="tags" list="known" placeholder="Tags, separated by commas" aria-label="Tags">
-  <datalist id="known"></datalist>
+  <small>Use #topic or #"multiple words". Link a note by typing its number, like #12.</small>
+  <div id="suggestions" class="row suggestions"></div>
   <div class="row"><button id="add" class="main">Save note</button><button id="import">Import</button><button id="export">Export</button><input type="file" id="file" accept=".json" hidden></div>
 </div>
 <small id="status" role="status"></small>
@@ -42,58 +44,196 @@ const $=s=>document.querySelector(s);
 const el=(tag,props={},...kids)=>{const n=Object.assign(document.createElement(tag),props);n.append(...kids);return n};
 const say=t=>$('#status').textContent=t;
 let db,notes=[],editing=null;
-const parseTags=s=>[...new Map(s.split(',').map(t=>t.trim()).filter(Boolean).map(t=>[t.toLowerCase(),t])).values()];
+// Quoted tags keep spaces, punctuation and legacy numeric topics distinct from links.
+const token=/#(?:"(?:[^"\\]|\\["\\])*"|[\p{L}\p{N}_][\p{L}\p{M}\p{N}_-]*)/gu;
+const reference=t=>/^#[1-9]\d*$/.test(t);
+function hashtag(name){
+  return '#'+(/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_-]*$/u.test(name)&&!/^\d+$/.test(name)?name:JSON.stringify(name));
+}
+function isTagStart(text,index){
+  return !index||!/[\p{L}\p{M}\p{N}_/#]/u.test(text[index-1]);
+}
+function tokens(text){
+  return [...text.matchAll(token)].filter(m=>isTagStart(text,m.index));
+}
+// Consume whole tags so an ampersand inside a quoted topic stays literal.
+function requiredTags(query){
+  const tags=[];
+  let end=0;
+  for(const m of tokens(query)){
+    if(query.slice(end,m.index).trim()!==(tags.length?'&':''))return [];
+    tags.push(m[0]);
+    end=m.index+m[0].length;
+  }
+  return end===query.length?tags:[];
+}
+function normalize(n){
+  let text=String(n.text);
+  const existing=new Set(tokens(text).map(m=>m[0].toLowerCase()));
+  for(const name of n.tags||[]){
+    const tag=hashtag(String(name).trim());
+    if(!existing.has(tag.toLowerCase()))text+=' '+tag;
+    existing.add(tag.toLowerCase());
+  }
+  return {id:String(n.id),text,created:Number(n.created)||Date.now(),number:n.number};
+}
 function write(fn){
   return new Promise((res,rej)=>{
-    const tx=db.transaction('notes','readwrite');
+    const tx=db.transaction(['notes','meta'],'readwrite');
     fn(tx.objectStore('notes'));
     tx.oncomplete=res;tx.onabort=tx.onerror=()=>rej(tx.error);
   });
 }
-async function put(note){
-  try{await write(s=>s.put(note))}catch(e){say('Not saved. Your browser refused the write; copy your text somewhere safe.');return false}
-  notes=[note,...notes.filter(n=>n.id!==note.id)].sort((a,b)=>b.created-a.created);
-  say('');return true;
+// Allocate numbers in the same transaction as the notes, even across tabs.
+function merge(current,incoming,last){
+  const ids=new Map(current.map(n=>[n.id,n]));
+  const mapping=new Map(), added=[];
+  const batch=incoming.map(normalize).sort((a,b)=>a.created-b.created);
+  const valid=v=>Number.isSafeInteger(v)&&v>0&&v<Number.MAX_SAFE_INTEGER;
+  let next=Math.max(last,...batch.map(n=>valid(n.number)?n.number:0));
+  for(const note of batch){
+    const old=ids.get(note.id), original=note.number;
+    if(valid(original)&&mapping.has(original))throw Error('Duplicate number');
+    if(old&&old.text===note.text){
+      if(valid(original))mapping.set(original,old.number);
+      continue;
+    }
+    if(old)note.id=crypto.randomUUID();
+    note.number=valid(original)&&original>last?original:++next;
+    if(!valid(note.number))throw Error('Invalid number');
+    if(valid(original))mapping.set(original,note.number);
+    ids.set(note.id,note);
+    added.push(note);
+  }
+  for(const note of added){
+    for(const m of tokens(note.text).reverse()){
+      const num=Number(m[0].slice(1));
+      if(reference(m[0])&&mapping.has(num)){
+        note.text=note.text.slice(0,m.index)+'#'+mapping.get(num)+note.text.slice(m.index+m[0].length);
+      }
+    }
+  }
+  return {added,next};
 }
-function knownTags(){
+async function insert(batch){
+  let result;
+  try{
+    await write(store=>{
+      const meta=store.transaction.objectStore('meta');
+      const last=meta.get('last'), all=store.getAll();
+      all.onsuccess=()=>{
+        const current=all.result.map(normalize);
+        const {added,next}=merge(current,batch,last.result||0);
+        for(const note of added)store.add(note);
+        meta.put(next,'last');
+        result={notes:current.concat(added),count:added.length};
+      };
+    });
+  }catch(e){say('Could not save notes. Check storage or the imported file.');return}
+  notes=result.notes.sort((a,b)=>b.created-a.created);
+  say('');render();return result.count;
+}
+function enableSuggestions(field,box){
+  field.oninput=()=>suggest(field,box);
+  field.addEventListener('keydown',e=>{
+    if(e.key!=='Tab'||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey||e.isComposing)return;
+    if(field.selectionStart!==field.selectionEnd||!box.firstElementChild)return;
+    suggest(field,box);
+    if(!box.firstElementChild)return;
+    e.preventDefault();
+    box.firstElementChild.click();
+  });
+}
+function suggest(field,box){
+  box.replaceChildren();
+  const end=field.selectionStart, match=field.value.slice(0,end).match(/(?:^|\s)#([^\s#]*)$/u);
+  if(!match)return;
   let chars=[];
-  try{chars=JSON.parse(localStorage.getItem('ttrpg-resource-tracker:characters')).chars.map(c=>c.name)}catch(e){}
-  $('#known').replaceChildren(...[...new Set([...chars,...notes.flatMap(n=>n.tags)])].map(value=>el('option',{value})));
+  try{chars=JSON.parse(localStorage.getItem('ttrpg-resource-tracker:characters')).chars.map(c=>hashtag(c.name))}catch(e){}
+  const prefix='#'+match[1].toLowerCase(),tags=new Map();
+  function record(tag,used){
+    const key=tag.toLowerCase();
+    if(reference(tag)||!key.startsWith(prefix))return;
+    if(!tags.has(key))tags.set(key,{tag,total:0,forms:new Map()});
+    if(!used)return;
+    const entry=tags.get(key);
+    entry.total++;
+    entry.forms.set(tag,(entry.forms.get(tag)||0)+1);
+  }
+  for(const tag of chars)record(tag,false);
+  for(const note of notes)for(const m of tokens(note.text))record(m[0],true);
+  for(const entry of [...tags.values()].slice(0,6)){
+    // Notes are newest first, so the first spelling wins ties.
+    let tag=entry.tag,best=0;
+    for(const [form,count] of entry.forms){
+      if(count>best){tag=form;best=count}
+    }
+    const counts=best===entry.total?entry.total:entry.total+' total, '+best+' this case';
+    box.append(el('button',{className:'tag',textContent:tag+' ('+counts+')',onclick:()=>{
+      field.setRangeText(tag+' ',end-match[1].length-1,end,'end');field.focus();box.replaceChildren();
+    }}));
+  }
+}
+function filterBy(tag){
+  $('#search').value=tag;render();$('#search').scrollIntoView({block:'nearest'});
+}
+function content(text){
+  const p=el('p');
+  let start=0;
+  for(const m of tokens(text)){
+    p.append(text.slice(start,m.index),el('button',{className:'inline',textContent:m[0],onclick:()=>filterBy(m[0])}));
+    start=m.index+m[0].length;
+  }
+  p.append(text.slice(start));return p;
 }
 function card(n){
   if(editing===n.id){
-    const text=el('textarea',{rows:5,value:n.text}),tags=el('input',{value:n.tags.join(', ')});
-    text.setAttribute('aria-label','Note');tags.setAttribute('aria-label','Tags');
-    return el('article',{},text,tags,el('div',{className:'row'},
-      el('button',{className:'main',textContent:'Save',onclick:async()=>{if(text.value.trim()&&await put({...n,text:text.value.trim(),tags:parseTags(tags.value)})){editing=null;render()}}}),
+    const text=el('textarea',{rows:5,value:n.text}),box=el('div',{className:'row suggestions'});
+    text.setAttribute('aria-label','Note #'+n.number);
+    enableSuggestions(text,box);
+    return el('article',{},el('strong',{textContent:'#'+n.number}),text,box,el('div',{className:'row'},
+      el('button',{className:'main',textContent:'Save',onclick:async()=>{
+        if(!text.value.trim())return;
+        const updated=normalize({...n,text:text.value.trim()});
+        try{await write(s=>s.put(updated))}catch(e){say('Could not save changes.');return}
+        notes=notes.map(x=>x.id===n.id?updated:x);editing=null;say('');render();
+      }}),
       el('button',{textContent:'Cancel',onclick:()=>{editing=null;render()}})));
   }
   const del=el('button',{textContent:'Delete',onclick:async()=>{
     if(del.textContent==='Delete'){del.textContent='Confirm delete';setTimeout(()=>del.textContent='Delete',3000);return}
     try{await write(s=>s.delete(n.id));notes=notes.filter(x=>x.id!==n.id);render()}catch(e){say('Could not delete. Try again.')}
   }});
-  return el('article',{},el('p',{textContent:n.text}),el('div',{className:'row'},
-    ...n.tags.map(t=>el('button',{className:'tag',textContent:t,onclick:()=>{$('#search').value='#'+t;render()}})),
+  return el('article',{},content(n.text),el('div',{className:'row'},
+    el('button',{className:'tag number',textContent:'#'+n.number,title:'Show this note and its references',onclick:()=>filterBy('#'+n.number)}),
     el('button',{className:'right',textContent:'Edit',onclick:()=>{editing=n.id;render()}}),del));
 }
 function render(){
   const q=$('#search').value.trim().toLowerCase();
+  const required=q.startsWith('#')?requiredTags(q):null;
   const shown=notes.filter(n=>{
-    if(q.startsWith('#'))return n.tags.some(t=>t.toLowerCase()===q.slice(1));
-    const all=(n.text+' '+n.tags.join(' ')).toLowerCase();
-    return q.split(/\s+/).every(w=>all.includes(w));
+    if(required){
+      const tags=new Set(tokens(n.text).map(m=>m[0].toLowerCase()));
+      tags.add('#'+n.number);
+      return required.length&&required.every(tag=>tags.has(tag));
+    }
+    return q.split(/\s+/).every(w=>n.text.toLowerCase().includes(w));
   });
+  if(reference(q)){
+    const target=notes.find(n=>'#'+n.number===q);
+    if(target)shown.splice(0,shown.length,target,...shown.filter(n=>n!==target));
+  }
   $('#list').replaceChildren(...shown.map(card));
   if(!shown.length)$('#list').append(el('p',{textContent:notes.length?'No notes match your search.':'No notes yet.'}));
-  knownTags();
+  suggest($('#text'),$('#suggestions'));
 }
 async function add(){
   const text=$('#text').value.trim();
   if(!text||!db)return;
   $('#text').value='';
-  if(await put({id:crypto.randomUUID(),text,tags:parseTags($('#tags').value),created:Date.now()}))render();
-  else $('#text').value=text;
+  if(!await insert([{id:crypto.randomUUID(),text,created:Date.now()}]))$('#text').value=text;
 }
+enableSuggestions($('#text'),$('#suggestions'));
 $('#add').onclick=add;
 $('#text').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&!matchMedia('(pointer:coarse)').matches){e.preventDefault();add()}};
 $('#search').oninput=render;
@@ -108,24 +248,27 @@ $('#file').onchange=async e=>{
   try{
     const data=JSON.parse(await f.text());
     if(data.app!=='ttrpg-notes')throw 0;
-    let count=0;
-    for(const n of data.notes){
-      const note={id:String(n.id),text:String(n.text),tags:parseTags((n.tags||[]).join(',')),created:Number(n.created)||Date.now()};
-      const old=notes.find(x=>x.id===note.id);
-      if(old&&old.text===note.text&&old.tags.join()===note.tags.join())continue;
-      if(old)note.id=crypto.randomUUID();
-      if(await put(note))count++;
-    }
-    render();say('Imported '+count+(count===1?' note.':' notes.'));
+    const count=await insert(data.notes);
+    if(count!==undefined)say('Imported '+count+(count===1?' note.':' notes.'));
   }catch(err){say('That file is not a notes export.')}
 };
-const req=indexedDB.open('ttrpg-notes',1);
-req.onupgradeneeded=()=>req.result.createObjectStore('notes',{keyPath:'id'});
+const req=indexedDB.open('ttrpg-notes',2);
+req.onblocked=()=>say('Close other Notes tabs to finish upgrading.');
+req.onupgradeneeded=e=>{
+  const store=e.oldVersion?req.transaction.objectStore('notes'):req.result.createObjectStore('notes',{keyPath:'id'});
+  const meta=req.result.createObjectStore('meta');
+  const all=store.getAll();
+  all.onsuccess=()=>{
+    const batch=all.result.sort((a,b)=>a.created-b.created);
+    batch.forEach((n,i)=>store.put({...normalize(n),number:i+1}));
+    meta.put(batch.length,'last');
+  };
+};
 req.onerror=()=>say('This browser is blocking storage, so notes cannot be saved here.');
 req.onsuccess=()=>{
   db=req.result;
   const all=db.transaction('notes').objectStore('notes').getAll();
-  all.onsuccess=()=>{notes=all.result.sort((a,b)=>b.created-a.created);render()};
+  all.onsuccess=()=>{notes=all.result.map(normalize).sort((a,b)=>b.created-a.created);render()};
 };
 </script>
 </body>

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notes</title>
+<style>
+:root{color-scheme:light;--bg:#e9edf0;--card:#fff;--ink:#1d2a38;--mute:#5b6a79;--line:#c5ced6;--accent:#7a2e4d;--on:#fff}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#141b23;--card:#1d2733;--ink:#e6ecf2;--mute:#9dadbd;--line:#384757;--accent:#e08aaa;--on:#1d0f16}}
+*{box-sizing:border-box}
+body{margin:0;padding:1rem;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+main{max-width:34rem;margin:auto}
+button,input,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.45rem .7rem}
+button{cursor:pointer}
+input,textarea{width:100%}
+textarea{resize:vertical}
+.row{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.4rem;align-items:center}
+.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
+#composer{margin:.75rem 0}
+#composer input{margin-top:.4rem}
+article{background:var(--card);border-left:5px solid var(--accent);border-radius:4px;padding:.75rem;margin:.6rem 0}
+article p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.tag{font-size:.85rem;padding:.1rem .6rem;border-radius:99px}
+.right{margin-left:auto}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+<input id="search" type="search" placeholder="Search text or tags" aria-label="Search notes">
+<div id="composer">
+  <textarea id="text" rows="3" placeholder="Write a note…" aria-label="New note"></textarea>
+  <input id="tags" list="known" placeholder="Tags, separated by commas" aria-label="Tags">
+  <datalist id="known"></datalist>
+  <div class="row"><button id="add" class="main">Save note</button><button id="import">Import</button><button id="export">Export</button><input type="file" id="file" accept=".json" hidden></div>
+</div>
+<small id="status" role="status"></small>
+<div id="list"></div>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const el=(tag,props={},...kids)=>{const n=Object.assign(document.createElement(tag),props);n.append(...kids);return n};
+const say=t=>$('#status').textContent=t;
+let db,notes=[],editing=null;
+const parseTags=s=>[...new Map(s.split(',').map(t=>t.trim()).filter(Boolean).map(t=>[t.toLowerCase(),t])).values()];
+function write(fn){
+  return new Promise((res,rej)=>{
+    const tx=db.transaction('notes','readwrite');
+    fn(tx.objectStore('notes'));
+    tx.oncomplete=res;tx.onabort=tx.onerror=()=>rej(tx.error);
+  });
+}
+async function put(note){
+  try{await write(s=>s.put(note))}catch(e){say('Not saved. Your browser refused the write; copy your text somewhere safe.');return false}
+  notes=[note,...notes.filter(n=>n.id!==note.id)].sort((a,b)=>b.created-a.created);
+  say('');return true;
+}
+function knownTags(){
+  let chars=[];
+  try{chars=JSON.parse(localStorage.getItem('ttrpg-resource-tracker:characters')).chars.map(c=>c.name)}catch(e){}
+  $('#known').replaceChildren(...[...new Set([...chars,...notes.flatMap(n=>n.tags)])].map(value=>el('option',{value})));
+}
+function card(n){
+  if(editing===n.id){
+    const text=el('textarea',{rows:5,value:n.text}),tags=el('input',{value:n.tags.join(', ')});
+    text.setAttribute('aria-label','Note');tags.setAttribute('aria-label','Tags');
+    return el('article',{},text,tags,el('div',{className:'row'},
+      el('button',{className:'main',textContent:'Save',onclick:async()=>{if(text.value.trim()&&await put({...n,text:text.value.trim(),tags:parseTags(tags.value)})){editing=null;render()}}}),
+      el('button',{textContent:'Cancel',onclick:()=>{editing=null;render()}})));
+  }
+  const del=el('button',{textContent:'Delete',onclick:async()=>{
+    if(del.textContent==='Delete'){del.textContent='Confirm delete';setTimeout(()=>del.textContent='Delete',3000);return}
+    try{await write(s=>s.delete(n.id));notes=notes.filter(x=>x.id!==n.id);render()}catch(e){say('Could not delete. Try again.')}
+  }});
+  return el('article',{},el('p',{textContent:n.text}),el('div',{className:'row'},
+    ...n.tags.map(t=>el('button',{className:'tag',textContent:t,onclick:()=>{$('#search').value='#'+t;render()}})),
+    el('button',{className:'right',textContent:'Edit',onclick:()=>{editing=n.id;render()}}),del));
+}
+function render(){
+  const q=$('#search').value.trim().toLowerCase();
+  const shown=notes.filter(n=>{
+    if(q.startsWith('#'))return n.tags.some(t=>t.toLowerCase()===q.slice(1));
+    const all=(n.text+' '+n.tags.join(' ')).toLowerCase();
+    return q.split(/\s+/).every(w=>all.includes(w));
+  });
+  $('#list').replaceChildren(...shown.map(card));
+  if(!shown.length)$('#list').append(el('p',{textContent:notes.length?'No notes match your search.':'No notes yet.'}));
+  knownTags();
+}
+async function add(){
+  const text=$('#text').value.trim();
+  if(!text||!db)return;
+  $('#text').value='';
+  if(await put({id:crypto.randomUUID(),text,tags:parseTags($('#tags').value),created:Date.now()}))render();
+  else $('#text').value=text;
+}
+$('#add').onclick=add;
+$('#text').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&!matchMedia('(pointer:coarse)').matches){e.preventDefault();add()}};
+$('#search').oninput=render;
+$('#export').onclick=()=>{
+  const a=el('a',{href:URL.createObjectURL(new Blob([JSON.stringify({app:'ttrpg-notes',notes},null,2)],{type:'application/json'})),download:'notes.json'});
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+$('#import').onclick=()=>$('#file').click();
+$('#file').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';
+  if(!f||!db)return;
+  try{
+    const data=JSON.parse(await f.text());
+    if(data.app!=='ttrpg-notes')throw 0;
+    let count=0;
+    for(const n of data.notes){
+      const note={id:String(n.id),text:String(n.text),tags:parseTags((n.tags||[]).join(',')),created:Number(n.created)||Date.now()};
+      const old=notes.find(x=>x.id===note.id);
+      if(old&&old.text===note.text&&old.tags.join()===note.tags.join())continue;
+      if(old)note.id=crypto.randomUUID();
+      if(await put(note))count++;
+    }
+    render();say('Imported '+count+(count===1?' note.':' notes.'));
+  }catch(err){say('That file is not a notes export.')}
+};
+const req=indexedDB.open('ttrpg-notes',1);
+req.onupgradeneeded=()=>req.result.createObjectStore('notes',{keyPath:'id'});
+req.onerror=()=>say('This browser is blocking storage, so notes cannot be saved here.');
+req.onsuccess=()=>{
+  db=req.result;
+  const all=db.transaction('notes').objectStore('notes').getAll();
+  all.onsuccess=()=>{notes=all.result.sort((a,b)=>b.created-a.created);render()};
+};
+</script>
+</body>
+</html>
